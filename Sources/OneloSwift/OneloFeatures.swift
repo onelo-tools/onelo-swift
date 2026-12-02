@@ -21,12 +21,16 @@ public final class OneloFeatures {
     /// exactly once — no double-ping from the watcher replaying `$attestToken`.
     private var _pendingTokenPing = false
     @ObservationIgnored private weak var monitor: OneloMonitor?
-    /// The only observable property: SwiftUI reads `cache[name]` via `feature(_:)`
+    /// Observable (with `planLimits`): SwiftUI reads `cache[name]` via `feature(_:)`
     /// and must re-render when SSE pushes a new snapshot. Everything else below is
     /// internal bookkeeping and must NOT trigger view invalidation — otherwise any
     /// call to `feature(_:)` from inside `body` mutates a tracked property and
     /// the view re-evaluates forever.
     private var cache: [String: FeatureState] = [:]
+    /// #1385 — the current identity's Plan Limits (name → whole number), from
+    /// the same snapshots as `cache`. Observable, so a view reading `limit(_:)`
+    /// re-renders when a new plan's limits arrive; only assigned on a change.
+    private var planLimits: [String: Int] = [:]
     /// #606 — change subscribers (`subscribe(_:)`), fired after every snapshot
     /// mutation. Ignored by Observation: registering a listener is not a state
     /// change a view should re-render for.
@@ -177,6 +181,7 @@ public final class OneloFeatures {
                 self._applySnapshot(
                     version: payload["config_version"] as? Int ?? self.configVersion,
                     features: features,
+                    limits: payload["limits"],
                 )
                 self._confirmSnapshot()
             }
@@ -198,6 +203,7 @@ public final class OneloFeatures {
                 self._applySnapshot(
                     version: payload["config_version"] as? Int ?? self.configVersion,
                     features: features,
+                    limits: payload["limits"],
                 )
                 self._confirmSnapshot()
             }
@@ -250,6 +256,21 @@ public final class OneloFeatures {
         // will include active flag state, enabling flag↔error correlation.
         monitor?.recordFlag(name, value: state.status.rawValue)
         return state
+    }
+
+    /// The current user's Plan Limit `name` (for example `"projects"` → 50),
+    /// or nil when their plan sets none. Read from every features snapshot
+    /// (`/resolve` and the Event Stream), kept with the features for the same
+    /// identity and cleared when the user changes or signs out. SwiftUI views
+    /// reading it re-render when the limits change.
+    public func limit(_ name: String) -> Int? {
+        planLimits[name]
+    }
+
+    /// All of the current user's Plan Limits (name → whole number); empty when
+    /// their plan sets none. A copy: changing it does not change the SDK.
+    public var limits: [String: Int] {
+        planLimits
     }
 
     /// Awaits a snapshot the server has confirmed for the CURRENT identity, so
@@ -434,7 +455,7 @@ public final class OneloFeatures {
             guard generation == identityGeneration, userId == currentUserId else { return }
             guard (200..<300).contains(status),
                   let features = response["features"] as? [String: [String: Any]] else { return }
-            _applyResolveResult(features)
+            _applyResolveResult(features, limits: response["limits"])
             _confirmSnapshot()
             _maybeWarnAnonymous(response)
         } catch {
@@ -444,8 +465,8 @@ public final class OneloFeatures {
 
     /// Internal seam for tests: applies a `/resolve` response shape to the cache
     /// without touching configVersion (REST resolve doesn't return it; SSE owns
-    /// the version cursor).
-    func _applyResolveResult(_ features: [String: [String: Any]]) {
+    /// the version cursor). `limits` is the raw `limits` value of the answer.
+    func _applyResolveResult(_ features: [String: [String: Any]], limits: Any? = nil) {
         var next: [String: FeatureState] = [:]
         for (name, dict) in features {
             guard let data = try? JSONSerialization.data(withJSONObject: dict),
@@ -461,6 +482,7 @@ public final class OneloFeatures {
             )
         }
         cache = next
+        _applyLimits(limits)
         _emitChange()
         _writeCache()
     }
@@ -814,7 +836,7 @@ public final class OneloFeatures {
     /// and the connection itself is opened by `_load()` via
     /// `eventStream.start(userId:sinceVersion:appVersion:)`.
 
-    private func _applySnapshot(version: Int, features: [String: [String: Any]]) {
+    private func _applySnapshot(version: Int, features: [String: [String: Any]], limits: Any?) {
         configVersion = version
         confirmedVersion = version
         var next: [String: FeatureState] = [:]
@@ -832,6 +854,7 @@ public final class OneloFeatures {
             )
         }
         cache = next
+        _applyLimits(limits)
         _emitChange()
         _writeCache()
         // Mirror the new version into the shared SSE stream so the NEXT
@@ -839,6 +862,32 @@ public final class OneloFeatures {
         // backend can then short-circuit with `up_to_date` instead of
         // resending the full snapshot.
         eventStream.updateSinceVersion(version)
+    }
+
+    /// A snapshot's `limits` object replaces the whole map; a missing or
+    /// non-object value keeps the last one.
+    private func _applyLimits(_ raw: Any?) {
+        guard let next = OneloFeatures._parseLimits(raw) else { return }
+        _setPlanLimits(next)
+    }
+
+    private func _setPlanLimits(_ next: [String: Int]) {
+        if next != planLimits { planLimits = next }
+    }
+
+    /// Reads a `limits` value: nil unless it is an object. Keeps only entries
+    /// holding a whole number; `JSONSerialization` hands booleans over as
+    /// `NSNumber` too (and `true as? Int` is 1), so they are dropped explicitly.
+    static func _parseLimits(_ raw: Any?) -> [String: Int]? {
+        guard let object = raw as? [String: Any] else { return nil }
+        var limits: [String: Int] = [:]
+        for (name, value) in object {
+            guard let number = value as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let whole = Int(exactly: number) else { continue }
+            limits[name] = whole
+        }
+        return limits
     }
 
     // MARK: - Persistence
@@ -859,6 +908,7 @@ public final class OneloFeatures {
         if !_loadCache(userId: userId) {
             configVersion = 0
             cache = [:]
+            _setPlanLimits([:])
             _emitChange()
         }
     }
@@ -870,6 +920,8 @@ public final class OneloFeatures {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return false }
         configVersion = json["config_version"] as? Int ?? 0
+        // An entry written before #1385 has no limits: an empty map.
+        let limits = OneloFeatures._parseLimits(json["limits"]) ?? [:]
         // v2 shape: features = [name: {status, reason?, required_plan?, upgrade_cta?}].
         // Persisting reason/required_plan matters: after a cold start the SSE
         // handshake often answers `up_to_date` (no fresh snapshot), so whatever
@@ -891,6 +943,7 @@ public final class OneloFeatures {
                 )
             }
             cache = next
+            _setPlanLimits(limits)
             _emitChange()
             return true
         } else if let features = json["features"] as? [String: String] {
@@ -903,6 +956,7 @@ public final class OneloFeatures {
                 }
             }
             cache = next
+            _setPlanLimits(limits)
             _emitChange()
             return true
         }
@@ -1005,6 +1059,7 @@ public final class OneloFeatures {
         let snapshot: [String: Any] = [
             "config_version": configVersion,
             "features": features,
+            "limits": planLimits,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: snapshot) else { return }
         UserDefaults.standard.set(data, forKey: key)

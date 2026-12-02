@@ -5,7 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [3.109.0] — 2026-11-18
+## [3.110.0] — 2026-11-29
+
+### Added
+
+- Plan Limits on `OneloFeatures` (#1385): `limit(_:) -> Int?` (for example `features.limit("projects")` → 50) and `limits: [String: Int]` (a copy). They come with every features snapshot — the `/resolve` answer and the Event Stream's `connected` and `features_updated` frames — under the same identity guards as the features: a frame for another identity, the anonymous fallback while a user is signed in, or a late `/resolve` for the previous user changes nothing. A snapshot's `limits` object replaces the whole map (`{}` clears it); a snapshot without `limits`, or with a value that is not an object, keeps the last map; `up_to_date` changes nothing. Only whole numbers are kept (booleans, fractions, strings and null are skipped). Limits are persisted in the same entry as the features, restored with them, and cleared on a user switch or sign-out; an entry written by an older SDK restores an empty map. A change notifies `subscribe(_:)` listeners and re-renders SwiftUI views that read it. The Swift SDK has no `/poll` channel (only the Event Stream and `/resolve`), so there is nothing to read there.
+
+## [3.109.1-staging] — 2026-11-28
+
+### Fixed
+
+- Non-interactive test runs no longer touch the macOS Keychain (#1221). `@_spi(Testing) import OneloSwift` exposes `OneloInMemorySessionStorage` and the `OneloAuth(config:storage:)` / `Onelo(publishableKey:…, storage:)` initializers over it, also in release builds; the sdk-e2e Swift runner uses them, so it no longer raises "wants to access key com.onelo.auth.…" dialogs. The public API is unchanged: `OneloAuth(config:)` and `Onelo(publishableKey:…)` keep storing the session in the Keychain.
+
+## [3.109.0-staging] — 2026-11-18
 
 ### Added
 

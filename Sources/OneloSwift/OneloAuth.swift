@@ -41,10 +41,24 @@ public final class OneloAuth: ObservableObject {
             // no SSE channel, so backend revoke_sdk_sessions() never reached
             // the client until the next app launch (or token refresh hit
             // a 401). Anchoring lifecycle here closes that gap.
-            if let session = currentSession {
-                _startHeartbeat(session: session)
-            } else {
-                _stopHeartbeat()
+            //
+            // A token refresh republishes the SAME user (#733): the Event
+            // Stream keeps its connection — the server checks the token only
+            // at connect, every reconnect reads a fresh token from `userToken`,
+            // and the confirmed `since_version` Features set is kept. Restarting
+            // it here reconnected at since_version 0 (a full snapshot) on every
+            // refresh. Only the heartbeat loop restarts, to send the new token —
+            // and the stream reconnects (keeping that version) only when its
+            // connection no longer serves this user (see `_reconnectStreamIfLost`).
+            if oldValue?.user.id != currentSession?.user.id {
+                if let session = currentSession {
+                    _startHeartbeat(session: session)
+                } else {
+                    _stopHeartbeat()
+                }
+            } else if let session = currentSession {
+                _startHeartbeatLoop(session: session)
+                _reconnectStreamIfLost(for: session)
             }
         }
     }
@@ -386,6 +400,16 @@ public final class OneloAuth: ObservableObject {
 
     public convenience init(config: OneloConfig) {
         self.init(config: config, storage: OneloSessionStorageFactory.production())
+    }
+
+    /// Test runs only (#1221): the session lives in `storage`, in memory, and
+    /// the Keychain is never touched. SPI, not `#if DEBUG`, so a release-built
+    /// runner (sdk-e2e) can use it.
+    @_spi(Testing)
+    public convenience init(config: OneloConfig, storage: OneloInMemorySessionStorage) {
+        // The cast picks the internal designated init; without it this
+        // initializer would call itself.
+        self.init(config: config, storage: storage as any OneloSessionStorage)
     }
 
     /// Designated initializer: `storage` holds the session and launch caches.
@@ -2571,8 +2595,27 @@ public final class OneloAuth: ObservableObject {
 
     private static let heartbeatInterval: TimeInterval = 13 * 60
 
+    /// The shared Event Stream counts as dead after this long without a frame.
+    /// The server sends a `: keepalive` every 30 s, so 90 s is three missed
+    /// keepalives (same window as `OneloFeatures._sseStaleThreshold`).
+    /// Internal var so tests can shrink it.
+    var _streamSilenceThreshold: TimeInterval = 90
+
     func _startHeartbeat(session: OneloSession) {
         _stopHeartbeat()
+        _startHeartbeatLoop(session: session)
+        // SDK 3.51+: shared SSE event stream delivers `session.revoked`
+        // in sub-second time. The handler was registered in `init` so it
+        // survives across signin → signout cycles. The heartbeat loop stays
+        // as the fallback for the rare case the long-lived SSE connection
+        // is blocked by a corporate firewall.
+        _eventStream.start(userId: session.user.id)
+    }
+
+    /// (Re)starts only the presence loop, leaving the Event Stream alone. The
+    /// loop captures `session.accessToken`, so a token refresh restarts it.
+    private func _startHeartbeatLoop(session: OneloSession) {
+        _heartbeatTask?.cancel()
         _heartbeatTask = Task { [weak self] in
             guard let self else { return }
             // Fire immediately, then repeat on interval
@@ -2581,12 +2624,25 @@ public final class OneloAuth: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(OneloAuth.heartbeatInterval * 1_000_000_000))
             }
         }
-        // SDK 3.51+: shared SSE event stream delivers `session.revoked`
-        // in sub-second time. The handler was registered in `init` so it
-        // survives across signin → signout cycles. Heartbeat above stays
-        // as the fallback for the rare case the long-lived SSE connection
-        // is blocked by a corporate firewall.
-        _eventStream.start(userId: session.user.id)
+    }
+
+    /// A republish of the same user (token refresh, entitlement update) is the
+    /// shared stream's only driver besides sign-in: Features leave a stream
+    /// they do not own alone. So it reopens the connection — same user, the
+    /// confirmed `since_version`, the fresh token — when it no longer serves
+    /// this user:
+    ///   • it fell back to anonymous after a refused token. The server never
+    ///     closes it, and until then no `session.revoked`,
+    ///     `paywall.access_changed` or `legal.consent_required` arrives, while
+    ///     Features ignore its frames;
+    ///   • it has been silent past three keepalives — a socket left dead by
+    ///     Mac sleep or App Nap.
+    /// A live, user-bound connection is left alone.
+    private func _reconnectStreamIfLost(for session: OneloSession) {
+        let anonymous = _eventStream.connectionUserId != session.user.id
+        let silent = Date().timeIntervalSince(_eventStream.lastActivityAt) > _streamSilenceThreshold
+        guard anonymous || silent else { return }
+        _eventStream.reconnect()
     }
 
     func _stopHeartbeat() {

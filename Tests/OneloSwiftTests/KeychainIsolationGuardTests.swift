@@ -13,7 +13,9 @@ import XCTest
 /// Security framework, App Attest's own Keychain helpers, the production store
 /// factory, or a public `OneloAuth(config:)` / `Onelo(publishableKey:)` that
 /// would build one. Build the SDK with `InMemorySessionStorage` and
-/// `Onelo(testingKey:…)` (Support/InMemorySessionStorage.swift) instead.
+/// `Onelo(testingKey:…)` (Support/InMemorySessionStorage.swift) instead, or,
+/// from an SPI-only test, with `OneloInMemorySessionStorage` and the
+/// `storage:` initializers (#1221).
 final class KeychainIsolationGuardTests: XCTestCase {
 
     private static let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -97,8 +99,12 @@ final class KeychainIsolationGuardTests: XCTestCase {
             for args in calls("OneloAuth(", in: source) where !args.contains("storage:") {
                 violations.append("\(file): OneloAuth(\(args.prefix(60))…) without an in-memory storage:")
             }
+            // `Onelo(publishableKey:…, storage:)` is the SPI initializer over
+            // an in-memory store (#1221); without `storage:` it is the public,
+            // Keychain-backed one.
             for args in calls("Onelo(", in: source)
-            where args.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("publishableKey:") {
+            where args.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("publishableKey:")
+                && !args.contains("storage:") {
                 violations.append("\(file): Onelo(publishableKey:) builds a Keychain-backed auth; use Onelo(testingKey:)")
             }
         }

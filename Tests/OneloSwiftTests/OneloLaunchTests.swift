@@ -19,6 +19,9 @@ final class OneloLaunchTests: XCTestCase {
     final class Stub: URLProtocol {
         nonisolated(unsafe) static var captured: [Captured] = []
         nonisolated(unsafe) static let lock = NSLock()
+        /// #748: the device is offline, so every request fails with a network
+        /// error instead of reaching the backend. Reset in `setUp`/`tearDown`.
+        nonisolated(unsafe) static var offline = false
 
         override class func canInit(with request: URLRequest) -> Bool {
             request.url?.host == "launch.invalid"
@@ -30,7 +33,13 @@ final class OneloLaunchTests: XCTestCase {
             let auth = request.value(forHTTPHeaderField: "Authorization")
             Self.lock.lock()
             Self.captured.append(Captured(path: path, authorization: auth))
+            let offline = Self.offline
             Self.lock.unlock()
+
+            if offline {
+                client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+                return
+            }
 
             let (status, json) = Self.reply(path: path, authorization: auth)
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
@@ -63,6 +72,11 @@ final class OneloLaunchTests: XCTestCase {
             return (204, nil)
         }
 
+        static func setOffline(_ value: Bool) {
+            lock.lock(); defer { lock.unlock() }
+            offline = value
+        }
+
         static func requests(_ suffix: String) -> [Captured] {
             lock.lock(); defer { lock.unlock() }
             return captured.filter { $0.path.hasSuffix(suffix) }
@@ -85,10 +99,11 @@ final class OneloLaunchTests: XCTestCase {
     override func setUp() {
         super.setUp()
         pk = "onelo_pk_live_launch\(UUID().uuidString.prefix(8))"
-        Stub.lock.lock(); Stub.captured = []; Stub.lock.unlock()
+        Stub.lock.lock(); Stub.captured = []; Stub.offline = false; Stub.lock.unlock()
     }
 
     override func tearDown() {
+        Stub.setOffline(false)
         for key in UserDefaults.standard.dictionaryRepresentation().keys
         where key.contains(".\(pk).") || key.hasSuffix(".\(pk)") {
             UserDefaults.standard.removeObject(forKey: key)
@@ -200,6 +215,34 @@ final class OneloLaunchTests: XCTestCase {
         let resolves = Stub.requests("/features/resolve")
         XCTAssertFalse(resolves.isEmpty, "the signed-out identity never loaded")
         XCTAssertTrue(resolves.allSatisfy { $0.authorization == nil })
+    }
+
+    // MARK: - #748: offline launch with no cached config
+
+    /// An app with a stored session launches offline, and no config was ever
+    /// cached (`storeSession` writes no `supabase_url`/`supabase_anon_key`), so
+    /// no auth client exists and no restore can run this launch. The restore
+    /// ends instead of staying pending: no session, not revoked (offline is not
+    /// a rejected key), and the stored session is kept so the next online
+    /// launch restores it.
+    func test_anOfflineLaunchWithNoCachedConfig_endsTheRestore_andKeepsTheStoredSession() async throws {
+        Stub.setOffline(true)
+        let storage = InMemorySessionStorage()
+        try storage.storeSession(userId: "u1")
+
+        let onelo = Onelo(testingKey: pk, baseURL: baseURL, storage: storage)
+        XCTAssertTrue(onelo.auth.authObject.isRestoringSession)
+        await waitUntil { !onelo.auth.authObject.isRestoringSession }
+
+        XCTAssertFalse(onelo.auth.authObject.isRestoringSession, "the restore never ended")
+        XCTAssertNil(onelo.auth.authObject.currentSession)
+        XCTAssertFalse(onelo.auth.authObject.isRevoked, "an offline launch was read as a rejected key")
+        XCTAssertTrue(onelo.auth.authObject.hasStoredSessionSync(),
+                      "the stored session was dropped, so the next online launch cannot restore it")
+        XCTAssertFalse(Stub.requests("/api/sdk/config").isEmpty, "the launch never tried to fetch the config")
+        XCTAssertTrue(Stub.requests("/api/sdk/auth/verify").isEmpty, "verified a session with no auth client")
+        XCTAssertFalse(Stub.requests("").contains { $0.authorization == "Bearer access-u1" },
+                       "a request went out as the stored user")
     }
 
     // MARK: - #731: ready() after a sign-in waits for the signed-in user

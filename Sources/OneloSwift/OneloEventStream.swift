@@ -81,6 +81,10 @@ public final class OneloEventStream {
     /// token. Feature handlers compare it with their identity so a no-user
     /// snapshot never stands in for a signed-in user's (onelo-swift-staging#1).
     private(set) var connectionUserId: String?
+    /// When the current connection last showed life: its connect, or any frame
+    /// it delivered (keepalive included). `OneloAuth` reads it to spot a dead
+    /// shared connection (Mac sleep, App Nap) when the session republishes.
+    private(set) var lastActivityAt: Date = .distantPast
     /// Explicit feature environment ("test"|"live") forwarded as the `environment`
     /// query param so the backend resolves the matching snapshot regardless of the
     /// key prefix. Nil → omitted → backend falls back to the key prefix. Set once by
@@ -169,6 +173,15 @@ public final class OneloEventStream {
     /// events; if it drops, the reconnect picks up the new version.
     public func updateSinceVersion(_ version: Int) {
         currentSinceVersion = version
+    }
+
+    /// Drops the current connection and opens a new one with the SAME
+    /// parameters — user, `since_version` (the confirmed one Features set via
+    /// `updateSinceVersion`), app version. No-op when not started. Unlike
+    /// `stop()` + `start(...)` it never falls back to since_version 0.
+    func reconnect() {
+        guard isStarted else { return }
+        _spawnConnectLoop()
     }
 
     /// Closes the stream and stops reconnecting. Safe to call when already
@@ -302,6 +315,7 @@ public final class OneloEventStream {
         )
         let headers = _OneloUserTokenWire.headers(token)
         connectionUserId = anonymous ? nil : currentUserId
+        lastActivityAt = Date()
 
         log.info("connecting userId=\(anonymous ? "<anon>" : (self.currentUserId ?? "<anon>"), privacy: .public) sinceVersion=\(self.currentSinceVersion)")
         let stream = _openStream?(queryItems, headers)
@@ -309,6 +323,7 @@ public final class OneloEventStream {
         var acceptanceNoted = false
         for try await event in stream {
             if Task.isCancelled { return }
+            lastActivityAt = Date()
             for handler in activityHandlers { handler() }
             // A keepalive only proves liveness; no handler receives it.
             if event.isComment { continue }

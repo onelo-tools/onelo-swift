@@ -1,7 +1,7 @@
 import Foundation
 
 public enum OneloSDK {
-    public static let sdkVersion = "3.109.0"
+    public static let sdkVersion = "3.110.0"
 }
 
 public enum UserRole: String, Codable, Sendable {

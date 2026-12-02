@@ -103,6 +103,39 @@ public final class Onelo: ObservableObject {
         )
     }
 
+    /// Test runs only (#1221): the same parameters as the public initializer,
+    /// with the session kept in `storage`, in memory, so the Keychain is never
+    /// touched. SPI, not `#if DEBUG`, so a release-built runner (sdk-e2e) can
+    /// use it.
+    @_spi(Testing)
+    public convenience init(
+        publishableKey: String,
+        callbackScheme: String = "",
+        baseURL: URL,
+        suppressIdentifyWarning: Bool = false,
+        featureDefaultStatus: FeatureStatus = .hidden,
+        autoLifecycleRefresh: Bool = true,
+        appVersion: String? = nil,
+        environment: String? = nil,
+        featureEnvironment: String? = nil,
+        language: String? = nil,
+        storage: OneloInMemorySessionStorage
+    ) {
+        self.init(
+            publishableKey: publishableKey,
+            callbackScheme: callbackScheme,
+            baseURL: baseURL,
+            suppressIdentifyWarning: suppressIdentifyWarning,
+            featureDefaultStatus: featureDefaultStatus,
+            autoLifecycleRefresh: autoLifecycleRefresh,
+            appVersion: appVersion,
+            environment: environment,
+            featureEnvironment: featureEnvironment,
+            language: language,
+            makeAuth: { OneloAuth(config: $0, storage: storage) }
+        )
+    }
+
     /// Designated initializer. `makeAuth` builds the `OneloAuth` from the
     /// resolved config: apps get `OneloAuth(config:)` (the Keychain); tests
     /// build one over an in-memory store so they never touch the real Keychain
